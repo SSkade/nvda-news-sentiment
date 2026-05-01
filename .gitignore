@@ -1,0 +1,38 @@
+# Environment
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+.venv/
+*.egg-info/
+
+# Data caches (re-downloadable)
+data/*.parquet
+data/*.csv
+data/raw/
+data/cache/
+
+# Results (generated) — PNGs and CSVs tracked for report reproducibility
+# data/*.parquet excluded (re-downloadable, large)
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# HuggingFace cache (per-user, large)
+.cache/

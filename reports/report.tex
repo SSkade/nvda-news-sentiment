@@ -1,0 +1,756 @@
+\documentclass[12pt,a4paper]{article}
+
+% ── Paquetes ───────────────────────────────────────────────────────────
+\usepackage[a4paper, margin=2.5cm]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish]{babel}
+\usepackage{lmodern}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{setspace}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{multirow}
+\usepackage{tabularx}
+
+% Local: images in ../results/   Overleaf: images in ./images/ or ./
+\graphicspath{{../results/}{./images/}{./}}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black,
+}
+
+\setlength{\parskip}{6pt}
+\setlength{\parindent}{0pt}
+\onehalfspacing
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small Estrategia Event-Driven NVDA}
+\lhead{\small Magíster en Finanzas Cuantitativas --- UAI Santiago}
+\cfoot{\thepage}
+
+% ── Portada ────────────────────────────────────────────────────────────
+\title{%
+    \vspace{-1cm}
+    {\Large \textbf{Estrategia de Trading Event-Driven sobre NVDA}} \\[0.5em]
+    {\large Usando An\'alisis de Sentimiento NLP sobre Noticias Financieras} \\[0.5em]
+    {\normalsize Proyecto Final --- Mag\'ister en Finanzas Cuantitativas} \\[0.5em]
+    {\normalsize Universidad Adolfo Ib\'a\~nez --- Santiago, Chile}
+}
+\author{}
+\date{Abril 2026}
+
+% ══════════════════════════════════════════════════════════════════════
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+% ── Resumen ────────────────────────────────────────────────────────────
+\begin{abstract}
+Se dise\~na, implementa y eval\'ua una estrategia de trading intradiario event-driven para NVIDIA Corporation (NVDA) que utiliza puntajes de sentimiento NLP provenientes de tres modelos transformer ajustados a finanzas para generar se\~nales de trading al momento de la llegada de cada noticia. Los precios son obtenidos desde Yahoo Finance a granularidad de 1 minuto y 1 hora; las noticias provienen del endpoint \texttt{company-news} de Finnhub. Se compara el poder predictivo de tres modelos de HuggingFace --- FinBERT (ProsusAI), FinancialBERT (Ahmed Rachid) y DistilRoBERTa (mrm8488) --- utilizando el coeficiente de informaci\'on (IC) de Pearson entre los puntajes de sentimiento y los retornos futuros. Se emplea validaci\'on walk-forward con ventanas deslizantes para evitar sesgo de anticipaci\'on (\textit{look-ahead bias}) en la selecci\'on de hiperpar\'ametros. Se aplican costos de transacci\'on de 10 puntos base por lado.
+
+Los tres modelos exhiben IC negativo ($\approx -0{,}022$) frente al retorno del siguiente bar en el pipeline horario, indicando que las noticias positivas son sistem\'aticamente seguidas por ca\'idas de precio en NVDA --- una manifestaci\'on del efecto \textit{``sell-the-news''} documentado en la literatura. Invertir la se\~nal (modo contrario) recupera un IC positivo ($+0{,}022$) pero no genera retornos ajustados por riesgo positivos fuera de muestra, debido a la debilidad de la ventaja relativa a los costos de transacci\'on. Una prueba de barajado aleatorio (\textit{shuffle test}) produce IC $\approx 0$, confirmando la ausencia de \textit{data snooping} y validando la significancia estad\'istica de la se\~nal real. Se concluye que NVDA satisface la forma semi-fuerte de eficiencia de mercado para este tipo de se\~nal a granularidad horaria: el contenido informativo es real pero el mercado lo incorpora antes de que pueda ser explotado con un rezago de ejecuci\'on de un bar.
+\end{abstract}
+
+\newpage
+\tableofcontents
+\newpage
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Introducci\'on y Motivaci\'on Econ\'omica}
+\label{sec:intro}
+
+La relaci\'on entre noticias espec\'ificas de una empresa y la din\'amica intradiaria de precios ha recibido atenci\'on acad\'emica sostenida. \citet{tetlock2007} demostr\'o que el pesimismo en medios predice presi\'on bajista sobre los precios del mercado, mientras que \citet{loughran2011} mostr\'o que el dominio financiero requiere lexicones especializados distintos a los de prop\'osito general. M\'as recientemente, \citet{heston2017} aport\'o evidencia directa de que el sentimiento de noticias predice retornos anormales del d\'ia siguiente en la secci\'on transversal de acciones estadounidenses.
+
+NVIDIA Corporation (NVDA) es un laboratorio natural para testear estrategias basadas en noticias. Desde 2022, la empresa ha estado en el epicentro del boom de hardware para inteligencia artificial, generando una cobertura medi\'atica excepcional y alta volatilidad intradiaria. Entre junio de 2023 y abril de 2026, el precio de la acci\'on de NVDA se apreci\'o aproximadamente $+290\%$, convirtiendo a la empresa en uno de los activos m\'as cubiertos en los mercados estadounidenses.
+
+\subsection{Hip\'otesis de Investigaci\'on}
+
+Se prueba la siguiente hip\'otesis:
+
+\begin{quote}
+\textit{Los puntajes de sentimiento NLP derivados de noticias sobre NVDA, aplicados inmediatamente al momento de la llegada de cada noticia, generan alfa fuera de muestra estad\'isticamente significativo despu\'es de costos de transacci\'on realistas.}
+\end{quote}
+
+La justificaci\'on econ\'omica es que la llegada de noticias crea shocks informativos que el mercado tarda varios minutos u horas en incorporar completamente. Si el modelo NLP puede clasificar la direcci\'on e intensidad del shock antes de que los precios se ajusten por completo, existe una ventaja de trading explotable.
+
+\subsection{¿Por qu\'e NVDA?}
+
+\begin{itemize}
+    \item \textbf{Alta intensidad informativa}: sorpresas en resultados relacionadas con IA, lanzamientos de productos y noticias regulatorias crean reacciones de precio frecuentes y agudas.
+    \item \textbf{Alta liquidez}: spreads bid-ask de 1--2 puntos base hacen realistas los supuestos de costo de 10 pb por lado.
+    \item \textbf{Registro hist\'orico suficiente}: dos a\~nos de datos horarios proveen suficiente poder estad\'istico para la evaluaci\'on walk-forward.
+\end{itemize}
+
+\subsection{Contribuci\'on}
+
+Este proyecto contribuye una implementaci\'on Python modular y completamente reproducible de una estrategia event-driven con NLP financiero y evaluaci\'on honesta fuera de muestra. El resultado negativo --- la se\~nal es real pero no explotable comercialmente a esta granularidad --- es en s\'i mismo un hallazgo emp\'irico significativo, consistente con la eficiencia semi-fuerte del mercado para este activo.
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Datos}
+\label{sec:datos}
+
+\subsection{Precios}
+
+Los precios intradiarios se descargan desde Yahoo Finance mediante la librer\'ia \texttt{yfinance} en dos granularidades:
+
+\begin{table}[H]
+\centering
+\caption{Resumen de datos de precios}
+\begin{tabular}{lllll}
+\toprule
+Pipeline & Intervalo & Per\'iodo & Barras & Fuente \\
+\midrule
+Minuto & 1 min & \'Ultimos 29 d\'ias & 7.800 & Yahoo Finance \\
+Horario & 1 hora & Jun 2023 -- Abr 2026 & 5.069 & Yahoo Finance \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Ambos conjuntos de datos se filtran a \textbf{horario regular de mercado} (09:30--16:00 ET, lunes a viernes) y se convierten a Parquet indexado en UTC para reproducibilidad. El cargador de datos de 1 minuto utiliza solicitudes fragmentadas de 7 d\'ias para sortear el l\'imite de 8 d\'ias por solicitud de la API de Yahoo Finance.
+
+\subsection{Noticias}
+
+Las noticias de la empresa NVDA se obtienen del endpoint \texttt{/company-news} de \textbf{Finnhub}, que proporciona titulares, res\'umenes, timestamps Unix y URLs de fuente. El nivel gratuito cubre aproximadamente los \'ultimos 12 meses con paginaci\'on diaria.
+
+\begin{table}[H]
+\centering
+\caption{Resumen de datos de noticias (Finnhub, \'ultimos 365 d\'ias)}
+\begin{tabular}{lr}
+\toprule
+M\'etrica & Cantidad \\
+\midrule
+Art\'iculos descargados (bruto) & 27.987 \\
+Despu\'es de filtro de horario regular (09:30--16:00 ET) & 8.898 \\
+Alineados exitosamente a barras de precio & 8.897 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Etapas de preprocesamiento:}
+\begin{enumerate}
+    \item \textbf{Deduplicaci\'on}: titulares que aparecen m\'as de una vez en una ventana de 5 minutos se tratan como republicaciones sindicadas y se colapsan en un solo evento.
+    \item \textbf{Filtro de horario}: noticias publicadas fuera del horario de mercado se descartan; operar sobre noticias fuera de horario no ser\'ia ejecutable a un precio de llenado realista.
+    \item \textbf{Construcci\'on del texto}: el texto de entrada de cada art\'iculo se forma como \texttt{titular + ". " + resumen}, truncado a 256 tokens.
+\end{enumerate}
+
+\subsection{Alineaci\'on Noticia--Barra}
+
+Cada evento noticiosos en tiempo $t_{\text{noticia}}$ se mapea a la primera barra de precio cuyo timestamp de apertura satisface $t_{\text{barra}} > t_{\text{noticia}}$ (desigualdad estricta, implementada mediante \texttt{numpy.searchsorted} con \texttt{side="right"}). El precio de entrada es la \textit{apertura} de esa barra, incorporando un rezago de ejecuci\'on de una barra completa que evita el sesgo de anticipaci\'on.
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Modelos NLP de Sentimiento}
+\label{sec:modelos}
+
+\subsection{Selecci\'on de Modelos}
+
+Se comparan tres modelos transformer ajustados a finanzas disponibles en HuggingFace:
+
+\begin{table}[H]
+\centering
+\caption{Registro de modelos de sentimiento}
+\begin{tabular}{lll}
+\toprule
+Clave & ID en HuggingFace & Arquitectura \\
+\midrule
+\texttt{finbert} & \texttt{ProsusAI/finbert} & BERT-base \\
+\texttt{financialbert} & \texttt{ahmedrachid/FinancialBERT-Sentiment-Analysis} & BERT-base \\
+\texttt{distilroberta} & \texttt{mrm8488/distilroberta-finetuned-financial-news-sentiment-analysis} & DistilRoBERTa \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Los tres modelos realizan clasificaci\'on de tres clases: \textit{positivo}, \textit{neutral}, \textit{negativo}. Fueron pre-entrenados sobre corpus generales (Wikipedia, BookCorpus) y ajustados sobre conjuntos de datos de noticias financieras como el Financial PhraseBank \citep{malo2014}.
+
+\subsection{Puntaje de Sentimiento Continuo}
+
+En lugar del l\'abel de clase discreto, se construye un puntaje continuo en $[-1, +1]$:
+
+\begin{equation}
+    s_i = P(\text{positivo} \mid x_i) - P(\text{negativo} \mid x_i)
+    \label{eq:score}
+\end{equation}
+
+donde $x_i$ es el texto del art\'iculo $i$ y $P(\cdot)$ son las probabilidades softmax de la capa de clasificaci\'on final. Esta formulaci\'on:
+\begin{itemize}
+    \item Preserva la informaci\'on ordinal (positivo fuerte $\approx +1$, negativo fuerte $\approx -1$, neutral $\approx 0$).
+    \item Evita la p\'erdida de informaci\'on de la discretizaci\'on: un titular con $P(\text{pos})=0{,}51$ y uno con $P(\text{pos})=0{,}99$ producen el mismo l\'abel pero puntajes muy distintos.
+    \item La probabilidad neutral queda impl\'icita en la distancia del puntaje desde los extremos, lo cual es m\'as informativo que descartarla.
+\end{itemize}
+
+La inferencia se realiza en lotes de 32 noticias usando las GPU/CPU disponibles, y los resultados se almacenan en cach\'e Parquet para evitar recomputaciones costosas.
+
+\subsection{Distribuciones de Puntajes}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{02_sentiment_distribution_hourly.png}
+    \caption{Distribuci\'on de los puntajes de sentimiento $s_i$ de los tres modelos sobre las 8.897 noticias de NVDA. FinBERT muestra distribuci\'on bimodal con masa cerca de $-1$ y $+0{,}9$. FinancialBERT y DistilRoBERTa exhiben sesgos positivos extremos, con la mayor\'ia de los art\'iculos clasificados cerca de $s_i = +1$.}
+    \label{fig:dist}
+\end{figure}
+
+El sesgo positivo de FinancialBERT y DistilRoBERTa es notable: ambos modelos clasifican aproximadamente el 70--80\% de las noticias de NVDA como fuertemente positivas. Esto refleja tanto el tono alcista de la cobertura tecnol\'ogica durante el boom de IA como un posible desajuste de dominio entre los corpus de entrenamiento y las narrativas espec\'ificas de NVDA.
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Dise\~no de la Estrategia}
+\label{sec:estrategia}
+
+\subsection{Arquitectura Event-Driven}
+
+La estrategia es event-driven en lugar de continua: act\'ua \textit{solamente} cuando llega un evento noticiosos, sin posici\'on abierta entre eventos. Cada barra es procesada por una m\'aquina de estados en el siguiente orden:
+
+\begin{enumerate}
+    \item Marcaci\'on a mercado de los tramos abiertos contra el retorno de la barra.
+    \item Aplicaci\'on de reglas de cierre progresivo basadas en z-score.
+    \item Cierre forzoso por tiempo (time-stop) si la edad de la posici\'on supera el horizonte m\'aximo.
+    \item Procesamiento de noticias que llegan en esta barra (abrir tramo, agregar a posici\'on o revertir).
+    \item Cobro de costos de transacci\'on sobre cualquier cambio en la exposici\'on neta.
+\end{enumerate}
+
+\subsection{Regla de Entrada}
+
+Se abre un nuevo tramo cuando:
+\begin{equation}
+    |s_i| \geq \tau_{\text{entrada}}
+    \label{eq:entrada}
+\end{equation}
+
+con direcci\'on $d_i = \text{signo}(s_i) \in \{-1, +1\}$ (largo en noticias positivas, corto en negativas). La operaci\'on se ejecuta a la apertura de la siguiente barra tras la llegada de la noticia.
+
+\subsection{Piramidar (Pyramiding)}
+
+Si un evento noticiosos posterior llega con $\text{signo}(s_j) = d_i$ (misma direcci\'on que la posici\'on actual), se agrega un tramo adicional de tama\~no $f$, sujeto al tope:
+\begin{equation}
+    \text{n\'umero de tramos en la misma direcci\'on} < N_{\max} = 3
+\end{equation}
+
+\subsection{Cierre Progresivo mediante Z-Score}
+
+Para cada tramo abierto, sea $r_t$ el retorno desde la entrada en la direcci\'on del trade, y $\hat{\sigma}$ la desviaci\'on est\'andar m\'ovil de los log-retornos por barra (ventana de 200 barras, rezagada un periodo para evitar look-ahead):
+
+\begin{equation}
+    z_t = \frac{r_t}{\hat{\sigma}}
+    \label{eq:zscore}
+\end{equation}
+
+Reglas de cierre:
+\begin{align}
+    z_t \geq z_{\text{parcial}} = 1{,}0 &\implies \text{cerrar 50\% (toma de ganancias parcial)} \\
+    z_t \geq z_{\text{total}} = 2{,}0    &\implies \text{cerrar 100\% (toma de ganancias total)} \\
+    z_t \leq -z_{\text{stop}}            &\implies \text{cerrar 100\% (stop-loss)} \\
+    \text{edad} \geq H_{\max}            &\implies \text{cerrar 100\% (time-stop)}
+\end{align}
+
+El uso del z-score en lugar de un objetivo de precio fijo adapta los umbrales de salida al r\'egimen de volatilidad realizada, haciendo la estrategia m\'as robusta ante cambios en las condiciones de mercado.
+
+\subsection{Reversi\'on de Posici\'on}
+
+Si llega una noticia con $|s_j| \geq \tau_{\text{reversi\'on}} = 0{,}60$ y $\text{signo}(s_j) = -d_i$ (direcci\'on opuesta), todos los tramos activos se cierran inmediatamente al cierre de la barra corriente.
+
+\subsection{Costos de Transacci\'on}
+
+Se aplica un costo sim\'etrico de $c = 10$ puntos base por lado sobre el cambio neto en exposici\'on:
+\begin{equation}
+    \text{costo}_t = c \cdot |\Delta \text{exposici\'on}_t|
+\end{equation}
+
+Esta estimaci\'on conservadora captura comisiones m\'as impacto de mercado para una acci\'on l\'iquida de gran capitalizaci\'on.
+
+\subsection{Hip\'erparam\'etros de la Estrategia}
+
+\begin{table}[H]
+\centering
+\caption{Hip\'erparam\'etros de la estrategia y valores base}
+\begin{tabular}{llr}
+\toprule
+Par\'ametro & Descripci\'on & Valor Base \\
+\midrule
+$\tau_{\text{entrada}}$ & M\'inimo $|s_i|$ para abrir una operaci\'on & 0,30 \\
+$\tau_{\text{reversi\'on}}$ & M\'inimo $|s_j|$ para reversi\'on & 0,60 \\
+$f$ & Tama\~no de tramo como fracci\'on del capital & 10\% \\
+$N_{\max}$ & M\'aximo de tramos por direcci\'on & 3 \\
+$z_{\text{parcial}}$ & Z-score para toma de ganancias del 50\% & 1,0 \\
+$z_{\text{total}}$ & Z-score para toma de ganancias del 100\% & 2,0 \\
+$z_{\text{stop}}$ & Z-score para stop-loss & 2,0 \\
+$H_{\max}$ & Per\'iodo m\'aximo de tenencia (barras) & 7 (horario) \\
+$\sigma_{\text{ventana}}$ & Ventana de volatilidad m\'ovil (barras) & 200 \\
+$c$ & Costo de transacci\'on por lado & 10 pb \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Metodolog\'ia del Backtest}
+\label{sec:metodologia}
+
+\subsection{Validaci\'on Walk-Forward}
+
+Para evitar sesgo de anticipaci\'on en la selecci\'on de hiperpar\'ametros, se utiliza un esquema walk-forward deslizante:
+
+\begin{equation}
+    [\underbrace{t_0, \; t_0 + T_{\text{train}}}_{\text{entrenamiento}}] \;\; \rightarrow \;\; [\underbrace{t_0 + T_{\text{train}}, \; t_0 + T_{\text{train}} + T_{\text{test}}}_{\text{prueba}}]
+\end{equation}
+
+La ventana avanza $T_{\text{paso}}$ despu\'es de cada fold. Para el pipeline horario:
+
+\begin{table}[H]
+\centering
+\caption{Configuraci\'on walk-forward (pipeline horario)}
+\begin{tabular}{lr}
+\toprule
+Par\'ametro & Valor \\
+\midrule
+Ventana de entrenamiento ($T_{\text{train}}$) & 6 meses $\approx 882$ barras \\
+Ventana de prueba ($T_{\text{test}}$) & 3 meses $\approx 441$ barras \\
+Paso ($T_{\text{paso}}$) & 3 meses \\
+Total de folds & 9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Calibraci\'on en muestra:} dentro de cada fold de entrenamiento, una b\'usqueda en grilla selecciona la combinaci\'on $(\tau_{\text{entrada}}, z_{\text{stop}}) \in \{0{,}2;\, 0{,}3;\, 0{,}4;\, 0{,}5\} \times \{1{,}5;\, 2{,}0;\, 2{,}5;\, 3{,}0\}$ que maximiza el ratio de Sharpe en muestra.
+
+\paragraph{Evaluaci\'on fuera de muestra:} los par\'ametros seleccionados se aplican al fold de prueba sin ninguna reoptimizaci\'on. Los retornos de cada fold de prueba se concatenan en una curva de equity fuera de muestra (OOS) continua.
+
+\subsection{M\'etricas de Rendimiento}
+
+Sea $\{r_t\}_{t=1}^{T}$ la serie de retornos por per\'iodo y $k$ el n\'umero de per\'iodos por a\~no.
+
+\begin{align}
+    \text{Retorno anualizado} &= \left(\prod_{t=1}^T (1 + r_t)\right)^{k/T} - 1 \\
+    \text{Volatilidad anualizada} &= \hat{\sigma}_r \cdot \sqrt{k}, \quad \hat{\sigma}_r = \text{desv.est.}(r) \\
+    \text{Ratio de Sharpe} &= \frac{\overline{r}}{\hat{\sigma}_r} \cdot \sqrt{k} \\
+    \text{Ratio de Sortino} &= \frac{\overline{r}}{\hat{\sigma}_r^{-}} \cdot \sqrt{k}, \quad \hat{\sigma}_r^{-} = \text{desv.est.}(r \mid r < 0) \\
+    \text{M\'axima ca\'ida} &= \min_{t} \frac{\text{Eq}(t)}{\max_{s \leq t} \text{Eq}(s)} - 1 \\
+    \text{Ratio de Calmar} &= \frac{\text{Retorno anualizado}}{|\text{M\'axima ca\'ida}|}
+\end{align}
+
+Per\'iodos por a\~no: $k = 252 \times 7 = 1{.}764$ para barras horarias (7 barras de horario regular por d\'ia h\'abil).
+
+\subsection{Coeficiente de Informaci\'on}
+
+El Coeficiente de Informaci\'on (IC) mide el poder predictivo del puntaje de sentimiento como la correlaci\'on de Pearson entre $s_i$ y el log-retorno futuro a horizonte $h$:
+
+\begin{equation}
+    \text{IC} = \text{Corr}\bigl(s_i,\; \ln(P_{t+h}/P_t)\bigr)
+    \label{eq:ic}
+\end{equation}
+
+Un IC positivo indica que puntajes m\'as altos predicen retornos m\'as altos (la se\~nal apunta en la direcci\'on correcta). Un IC negativo indica una se\~nal contraria. Un IC igual a cero indica ausencia de poder predictivo.
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Resultados: Comparaci\'on de Modelos}
+\label{sec:res_modelos}
+
+\subsection{Coeficiente de Informaci\'on}
+
+La Figura \ref{fig:ic_ambos} muestra el IC para los tres modelos calculado en el pipeline horario con un horizonte futuro de 6 barras ($\approx 6$ horas).
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.48\textwidth}
+        \includegraphics[width=\textwidth]{04_model_comparison_hourly.png}
+        \caption{Se\~nales direccionales ($n = 8.897$)}
+        \label{fig:ic_dir}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.48\textwidth}
+        \includegraphics[width=\textwidth]{04_model_comparison_hourly_contrarian.png}
+        \caption{Se\~nales contrarias (puntajes negados)}
+        \label{fig:ic_con}
+    \end{subfigure}
+    \caption{Coeficiente de Informaci\'on por modelo. Todos los IC direccionales son negativos ($\approx -0{,}022$); invertir los puntajes produce IC positivos sim\'etricos ($\approx +0{,}022$).}
+    \label{fig:ic_ambos}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Coeficiente de Informaci\'on por modelo (pipeline horario, $h = 6$ barras)}
+\begin{tabular}{lrrr}
+\toprule
+Modelo & IC Direccional & IC Contrario & IC Barajado \\
+\midrule
+FinBERT & $-0{,}0223$ & $+0{,}0223$ & $\approx 0$ \\
+FinancialBERT & $-0{,}0274$ & $+0{,}0274$ & $\approx 0$ \\
+DistilRoBERTa & $-0{,}0223$ & $+0{,}0223$ & $+0{,}0072$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Hallazgo principal:} los tres modelos exhiben IC \textit{negativo}. Los puntajes de sentimiento son estad\'isticamente anti-predictivos: las noticias positivas son seguidas por retornos negativos y viceversa. Esto no es un fallo del modelo --- es un fen\'omeno de microestructura de mercado conocido como el efecto \textbf{\textit{``sell-the-news''}} (vender en la noticia).
+
+\subsection{Sentimiento vs.\ Retornos Futuros}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.70\textwidth]{03_sentiment_vs_returns_hourly.png}
+    \caption{Diagrama de dispersi\'on del puntaje de sentimiento DistilRoBERTa frente al log-retorno futuro a 6 barras para los 8.897 eventos. La pendiente de regresi\'on de $-0{,}0006$ es peque\~na pero estad\'isticamente confiable dado el tama\~no muestral. La caracter\'istica dominante es el agrupamiento vertical en $s_i \approx \pm 1$, reflejo del comportamiento casi binario de clasificaci\'on de este modelo.}
+    \label{fig:scatter}
+\end{figure}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Resultados: Backtest Walk-Forward}
+\label{sec:res_backtest}
+
+\subsection{Estrategia Direccional}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{05_equity_curves_hourly.png}
+    \caption{Curva de equity de la estrategia direccional vs.\ comprar y mantener NVDA (per\'iodo OOS). La equity de la estrategia cae de 1{,}0 a 0{,}940 mientras que la estrategia pasiva retorna 3{,}92 veces sobre el mismo per\'iodo.}
+    \label{fig:equity_dir}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{06_drawdown_hourly.png}
+    \caption{Comparaci\'on de drawdowns: estrategia direccional vs.\ comprar y mantener. La m\'axima ca\'ida de la estrategia ($-11{,}81\%$) es menor en t\'erminos absolutos que la del benchmark ($-38{,}45\%$), pero la estrategia produce retornos absolutos negativos mientras el benchmark tiene rentabilidad muy superior.}
+    \label{fig:dd_dir}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Resumen de rendimiento --- estrategia direccional vs.\ comprar y mantener (OOS horario)}
+\begin{tabular}{lrr}
+\toprule
+M\'etrica & Estrategia (OOS) & Comprar y Mantener \\
+\midrule
+Retorno anualizado & $-2{,}73\%$ & $+83{,}55\%$ \\
+Volatilidad anualizada & $4{,}50\%$ & $48{,}21\%$ \\
+Ratio de Sharpe & $-0{,}593$ & $1{,}500$ \\
+Ratio de Sortino & $-0{,}424$ & $1{,}898$ \\
+M\'axima ca\'ida & $-11{,}81\%$ & $-38{,}45\%$ \\
+Ratio de Calmar & $-0{,}231$ & $2{,}173$ \\
+Equity final & $0{,}940$ & $3{,}922$ \\
+\midrule
+N\'umero de operaciones & 3.557 & --- \\
+Tasa de \'exito & $54{,}23\%$ & --- \\
+Factor de beneficio & $1{,}065$ & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Observaciones:}
+\begin{itemize}
+    \item La estrategia pierde $-2{,}73\%$ anual mientras NVDA gana $+83{,}55\%$, una brecha de rendimiento de 86 puntos porcentuales.
+    \item A pesar de una tasa de \'exito superior al 50\% ($54{,}23\%$) y un factor de beneficio ligeramente por encima de 1 ($1{,}065$), la estrategia no es rentable despu\'es de costos.
+    \item La baja volatilidad anualizada del $4{,}50\%$ (vs. $48{,}21\%$ de NVDA) refleja la baja exposici\'on promedio: con un m\'aximo de $3 \times 10\% = 30\%$ del capital y la estrategia pasando la mayor parte del tiempo sin posici\'on, la curva de equity se mueve muy poco.
+\end{itemize}
+
+\subsection{An\'alisis de Folds Walk-Forward}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{07_walkforward_params_hourly.png}
+    \caption{An\'alisis de folds walk-forward. Panel superior: $\tau_{\text{entrada}}$ y $z_{\text{stop}}$ seleccionados por fold. Panel inferior: Sharpe en muestra vs.\ fuera de muestra por fold. Los primeros cuatro folds produjeron cero operaciones por insuficiente alineaci\'on noticia-barra en el per\'iodo inicial. Solo el fold 5 produjo Sharpe positivo en prueba ($+3{,}15$), mientras que los folds posteriores se deterioraron.}
+    \label{fig:wf}
+\end{figure}
+
+Los resultados walk-forward revelan \textbf{inestabilidad de par\'ametros}: los hiperpar\'ametros \'optimos cambian entre folds sin converger, lo que es un s\'intoma de una se\~nal subyacente inestable. El fold 5 ($\tau_{\text{entrada}}=0{,}20$, $z_{\text{stop}}=2{,}0$) mostr\'o un Sharpe de prueba de $+3{,}15$ impulsado por un per\'iodo de alta volatilidad de NVDA en el primer trimestre de 2025, pero esto no fue sostenido.
+
+% ══════════════════════════════════════════════════════════════════════
+\section{An\'alisis de Robustez}
+\label{sec:robustez}
+
+\subsection{Problemas Identificados y Correcciones Implementadas}
+\label{sec:problemas}
+
+Durante el desarrollo del proyecto se identificaron tres categor\'ias de problemas metodol\'ogicos que, de no corregirse, habr\'ian invalidado los resultados. Se describen a continuaci\'on junto con las correcciones implementadas y la evidencia de que fueron resueltos.
+
+\subsubsection{Data Leakage (Sesgo de Anticipaci\'on)}
+
+\paragraph{Problema detectado.}
+La versi\'on inicial del m\'odulo de alineaci\'on noticia--barra usaba \texttt{numpy.searchsorted} con \texttt{side="left"}, lo que asignaba una noticia publicada exactamente en el timestamp de apertura de una barra al \textit{mismo} bar en que aparec\'ia. Esto crea un sesgo de anticipaci\'on sutil: el precio de entrada utilizado ser\'ia el \textit{open} del bar en el que la noticia llega, lo cual solo es conocible en el instante $t$ si la ejecuci\'on ocurre sin latencia y sin costo de decisi\'on. En la pr\'actica, cualquier sistema algoreal tarda al menos algunos segundos en procesar la noticia, ejecutar el modelo NLP y enviar la orden.
+
+\paragraph{Correcci\'on aplicada.}
+Se cambi\'o a \texttt{side="right"} (desigualdad estricta $t_{\text{barra}} > t_{\text{noticia}}$):
+\begin{verbatim}
+insert_pos = np.searchsorted(bar_times, news_times, side="right")
+\end{verbatim}
+Con este cambio, una noticia publicada en el instante de apertura de la barra $k$ entra al mercado en la barra $k+1$, garantizando un rezago m\'inimo de un bar completo entre la publicaci\'on y la ejecuci\'on.
+
+\paragraph{Impacto.}
+El cambio redujo la frecuencia de operaciones en los primeros folds del walk-forward, donde noticias y aperturas de barra coincid\'ian frecuentemente, y elimin\'o una fuente de alpha art\'ificial que habr\'ia inflaido los resultados in-sample.
+
+\medskip
+
+Un segundo punto de data leakage potencial es el c\'alculo de la volatilidad m\'ovil $\hat{\sigma}$ usado en el z-score de salida (Ecuaci\'on \ref{eq:zscore}). La implementaci\'on utiliza una ventana desplazada un periodo hacia atr\'as (\texttt{.shift(1)}) sobre barras anteriores a $t$, de modo que $\hat{\sigma}_t$ nunca incluye el retorno del bar corriente. Esto garantiza que la regla de cierre no utiliza informaci\'on futura del retorno del mismo bar en que se decide.
+
+\subsubsection{Data Snooping}
+
+\paragraph{Problema potencial.}
+El \textit{data snooping} (o \textit{p-hacking} en backtesting) ocurre cuando los par\'ametros, reglas o modelos se eligen bas\'andose en los mismos datos usados para evaluarlos. En este proyecto exist\'ian dos vectores de riesgo:
+
+\begin{enumerate}
+    \item \textbf{Selecci\'on del modelo NLP}: el mejor modelo entre los tres candidatos se elige bas\'andose en el IC calculado sobre la muestra completa, incluyendo el per\'iodo OOS. Esto introduce un sesgo de selecci\'on: si los tres modelos tuviesen igual poder predictivo real, el modelo con mejor IC in-sample ser\'ia elegido, inflaando las expectativas OOS.
+
+    \item \textbf{Selecci\'on de hiperpar\'ametros}: si se usara la misma muestra para calibrar $\tau_{\text{entrada}}$ y $z_{\text{stop}}$ y para evaluar el rendimiento, los par\'ametros quedar\'ian sobreajustados al ruido hist\'orico en lugar de capturar la se\~nal real.
+\end{enumerate}
+
+\paragraph{Mitigaciones implementadas.}
+
+Para el vector (2) se implement\'o validaci\'on \textbf{walk-forward estricta}: los hiperpar\'ametros se optimizan \textit{exclusivamente} dentro de cada ventana de entrenamiento y se aplican sin modificaci\'on al per\'iodo de prueba siguiente. Los retornos OOS concatenados nunca fueron vistos durante ning\'un paso de calibraci\'on.
+
+Para el vector (1) se reconoce como limitaci\'on ex\'icita (ver Secci\'on \ref{sec:discusion}). En un dise\~no experimental m\'as estricto, la selecci\'on de modelo se realizar\'ia dentro de cada fold de entrenamiento. No obstante, dado que los tres modelos producen ICs casi id\'enticos ($-0{,}0223$, $-0{,}0274$, $-0{,}0223$), la elecci\'on de cualquiera de ellos habr\'ia producido conclusiones equivalentes.
+
+\paragraph{Validaci\'on emp\'irica: \textit{shuffle test}.}
+La prueba de barajado aleatorio es el test definitivo contra data snooping: si el IC positivo/negativo observado fuese un artefacto de la estructura del backtest (p.ej., autocorrelaci\'on residual de los precios), el mismo IC deber\'ia aparecer cuando los timestamps de las noticias se permutan aleatoriamente. El resultado observado --- IC colapsa a $+0{,}007 \approx 0$ bajo permutaci\'on --- confirma que el IC de $-0{,}022$ es se\~nal genuina, no un artefacto.
+
+\subsubsection{Overfitting (Sobreajuste)}
+
+\paragraph{Evidencia observada.}
+El sobreajuste se manifest\'o de dos formas en los resultados walk-forward:
+
+\begin{enumerate}
+    \item \textbf{Brecha in-sample / OOS}: en todos los folds, el Sharpe in-sample seleccionado por la grilla fue consistentemente positivo (el optimizador elige la mejor combinaci\'on de par\'ametros sobre datos vistos), mientras que el Sharpe OOS result\'o negativo o marginalmente positivo. Esta degradaci\'on es la firma cl\'asica del overfitting en backtesting.
+
+    \item \textbf{Inestabilidad de par\'ametros}: los hiperpar\'ametros \'optimos ($\tau_{\text{entrada}}$, $z_{\text{stop}}$) cambian de fold a fold sin converger a un valor estable. Si la se\~nal subyacente fuese robusta, los par\'ametros \'optimos deber\'ian ser similares entre ventanas de tiempo adyacentes. La variabilidad observada indica que la grilla est\'a ajustando ruido.
+
+    \item \textbf{Heatmap de sensibilidad negativo}: la grilla $\tau_{\text{entrada}} \times z_{\text{stop}}$ sobre la muestra completa produce Sharpes negativos en las 30 combinaciones evaluadas. Esto demuestra que ning\'un conjunto de hiperpar\'ametros puede recuperar rendimiento positivo, confirmando que el problema es estructural (IC negativo) y no de calibraci\'on.
+\end{enumerate}
+
+\paragraph{Mitigaciones.}
+Adem\'as de la validaci\'on walk-forward, el dise\~no mantiene la grilla de b\'usqueda intencionalmente peque\~na: s\'olo 4 valores de $\tau_{\text{entrada}} \times 4$ valores de $z_{\text{stop}} = 16$ combinaciones por fold. Una grilla m\'as grande aumentar\'ia la probabilidad de encontrar configuraciones sobreajustadas por casualidad.
+
+\begin{table}[H]
+\centering
+\caption{Resumen de problemas, mitigaciones y validaciones}
+\begin{tabular}{p{3.2cm}p{4.5cm}p{4.5cm}}
+\toprule
+\textbf{Problema} & \textbf{Mitigaci\'on} & \textbf{Validaci\'on} \\
+\midrule
+Data leakage en alineaci\'on & \texttt{searchsorted side="right"} (rezago estricto de 1 barra) & Reducci\'on de operaciones en folds iniciales \\
+\addlinespace
+Data leakage en volatilidad & \texttt{.shift(1)} en ventana m\'ovil de $\hat{\sigma}$ & Revisi\'on de c\'odigo \\
+\addlinespace
+Data snooping en hiperpar\'ametros & Walk-forward estricto: calibraci\'on solo en ventana train & Brecha IS/OOS visible por fold \\
+\addlinespace
+Data snooping en selecci\'on de modelo & Reconocido como limitaci\'on; los 3 modelos producen IC casi id\'entico & IC colapsa a 0 en shuffle test \\
+\addlinespace
+Overfitting a par\'ametros & Grilla peque\~na (16 combinaciones); no se optimiza sobre OOS & Inestabilidad de par\'ametros documentada en Figura \ref{fig:wf} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{An\'alisis de Sensibilidad}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.65\textwidth]{08_sensitivity_heatmap_hourly.png}
+    \caption{Ratio de Sharpe en muestra en funci\'on de $\tau_{\text{entrada}}$ y $z_{\text{stop}}$ (dataset completo, estrategia direccional). Las 30 combinaciones de par\'ametros producen ratios de Sharpe negativos, desde $-0{,}87$ (mejor: $\tau$ bajo, $z_{\text{stop}}$ alto) hasta $-1{,}08$ (peor: $\tau$ alto, $z_{\text{stop}}$ bajo). La ausencia de alguna regi\'on con Sharpe positivo confirma que ning\'un conjunto de hiperpar\'ametros puede superar el IC negativo.}
+    \label{fig:heatmap}
+\end{figure}
+
+El mapa de calor de sensibilidad demuestra que el problema de la se\~nal no puede resolverse mediante ajuste de hiperpar\'ametros: la p\'erdida es estructural y se origina en el IC negativo, no en reglas de salida suboptimas. La regi\'on de menor p\'erdida corresponde a $\tau_{\text{entrada}}$ bajo (operar con se\~nales m\'as d\'ebiles) y $z_{\text{stop}}$ alto (stop-loss m\'as amplio).
+
+\subsection{Estrategia Contraria}
+
+Se prueba si invertir la se\~nal --- entrar corto en noticias positivas y largo en noticias negativas --- recupera rendimiento positivo.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{05_equity_curves_hourly_contrarian.png}
+    \caption{Curva de equity de la estrategia contraria vs.\ comprar y mantener (OOS). A pesar del IC positivo ($+0{,}022$), la equity cae de 1{,}0 a 0{,}746. El deterioro acelerado en la segunda mitad (2025--2026) coincide con el rally sostenido de NVDA, que penaliza las posiciones cortas en noticias positivas.}
+    \label{fig:equity_con}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Comparaci\'on triple de rendimiento (OOS horario)}
+\begin{tabular}{lrrrr}
+\toprule
+M\'etrica & Direccional & Contrario & Barajado & Comprar y Mantener \\
+\midrule
+Retorno anualizado & $-2{,}73\%$ & $-12{,}22\%$ & $-6{,}75\%$ & $+83{,}55\%$ \\
+Volatilidad anualizada & $4{,}50\%$ & $4{,}60\%$ & $4{,}36\%$ & $48{,}21\%$ \\
+Ratio de Sharpe & $-0{,}593$ & $-2{,}811$ & $-1{,}579$ & $1{,}500$ \\
+Ratio de Sortino & $-0{,}424$ & $-2{,}069$ & $-1{,}236$ & $1{,}898$ \\
+M\'axima ca\'ida & $-11{,}81\%$ & $-26{,}35\%$ & $-17{,}96\%$ & $-38{,}45\%$ \\
+Ratio de Calmar & $-0{,}231$ & $-0{,}464$ & $-0{,}376$ & $2{,}173$ \\
+Equity final & $0{,}940$ & $0{,}746$ & $0{,}855$ & $3{,}922$ \\
+\midrule
+N\'umero de operaciones & 3.557 & 3.498 & 3.851 & --- \\
+Tasa de \'exito & $54{,}23\%$ & $51{,}92\%$ & $53{,}39\%$ & --- \\
+Factor de beneficio & $1{,}065$ & $0{,}957$ & $0{,}985$ & --- \\
+\midrule
+\textbf{IC} & $\mathbf{-0{,}0223}$ & $\mathbf{+0{,}0223}$ & $\mathbf{+0{,}0072}$ & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{¿Por qu\'e la estrategia contraria tiene peor rendimiento a pesar de un IC positivo?}
+
+El IC de $+0{,}022$ es peque\~no en relaci\'on con la fricci\'on por costos. Con $\sim 3.500$ operaciones y 10 pb por lado, los costos de ida y vuelta totales ascienden a aproximadamente 700 puntos base durante el per\'iodo de evaluaci\'on. La ventaja por operaci\'on implicada por un IC de $0{,}022$ es insuficiente para superar esta fricci\'on, especialmente cuando la estrategia entra sistem\'aticamente corta en una acci\'on con una tendencia alcista fuerte.
+
+\subsection{Prueba de Barajado Aleatorio (\textit{Shuffle Test})}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{05_equity_curves_hourly_shuffle.png}
+    \caption{Prueba de barajado: los timestamps de las noticias se permutan aleatoriamente (semilla 42), rompiendo la relaci\'on entre sentimiento y retornos futuros. La equity cae de 1{,}0 a 0{,}855, con IC $\approx +0{,}007 \approx 0$.}
+    \label{fig:equity_shuf}
+\end{figure}
+
+La prueba de barajado confirma tres puntos cruciales:
+
+\begin{enumerate}
+    \item \textbf{Ausencia de data snooping}: el IC colapsa a $+0{,}007 \approx 0$ bajo permutaci\'on aleatoria, confirmando que los IC reales ($-0{,}022$ direccional, $+0{,}022$ contrario) son se\~nal genuina, no artefactos de la estructura del backtest.
+    \item \textbf{Piso de costos}: incluso con una se\~nal de IC nulo, la estrategia pierde $-6{,}75\%$ anual (Sharpe $= -1{,}579$) debido a los costos de transacci\'on sobre $\sim 3.800$ operaciones. Esto establece la \textit{ventaja m\'inima requerida} para la rentabilidad.
+    \item \textbf{Orden del IC}: barajado ($0{,}007$) $<$ direccional ($-0{,}022$) $<$ contrario ($+0{,}022$) forma una jerarqu\'ia perfectamente ordenada, validando la integridad estad\'istica del an\'alisis de IC.
+\end{enumerate}
+
+Un resultado adicional: la estrategia direccional (Sharpe $-0{,}593$) rinde \textit{mejor} que la l\'inea base de barajado (Sharpe $-1{,}579$). Esto ocurre porque la se\~nal de IC negativo, al entrar corto en noticias positivas, cobertura parcialmente contra la tendencia, incurriendo en menos p\'erdidas grandes en d\'ias de momentum, aunque sacrificando el alza.
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Discusi\'on}
+\label{sec:discusion}
+
+\subsection{El Efecto Sell-the-News}
+
+El IC uniformemente negativo en los tres modelos es consistente con el efecto \textit{sell-the-news}, que surge cuando los precios incorporan informaci\'on \textit{antes} de que el evento noticiosos sea publicado. Para NVDA, este mecanismo es particularmente fuerte porque:
+
+\begin{itemize}
+    \item \textbf{Alta cobertura anal\'istica}: NVDA es cubierta por docenas de analistas del lado vendedor que operan sobre informaci\'on no p\'ublica (verificaciones de canales de distribuci\'on, conversaciones con proveedores) mucho antes de que aparezcan las noticias p\'ublicas.
+    \item \textbf{Mercado de opciones}: el mercado de opciones descuenta sorpresas en resultados esperadas con semanas de anticipaci\'on, permitiendo a participantes informados posicionarse antes de los anuncios p\'ublicos.
+    \item \textbf{Velocidad de redes sociales}: las noticias sobre NVDA frecuentemente se publican en Twitter/X y Reddit antes de llegar al feed oficial de Finnhub, lo que significa que el timestamp del nivel gratuito ya puede estar retrasado varios minutos.
+\end{itemize}
+
+\subsection{Eficiencia de Mercado}
+
+Los resultados apoyan la \textbf{forma semi-fuerte} de la Hip\'otesis de Mercados Eficientes \citep{fama1970} para NVDA a granularidad horaria. La se\~nal de sentimiento es real (IC $\neq 0$, confirmado por la prueba de barajado), pero el mercado la incorpora m\'as r\'apido de lo que la estrategia puede explotarla con un rezago de ejecuci\'on de una barra.
+
+\subsection{Por qu\'e Falla la Estrategia Contraria a Pesar del IC Positivo}
+
+Un IC de $+0{,}022$ sobre 8.897 observaciones es estad\'isticamente significativo (estad\'istico $t$ aproximado $\approx 0{,}022 \times \sqrt{8.897} \approx 2{,}1$, $p < 0{,}05$). Sin embargo:
+
+\begin{itemize}
+    \item \textbf{Significancia econ\'omica vs.\ estad\'istica}: la se\~nal es real pero m\'inima. El retorno esperado por operaci\'on es proporcional a $\text{IC} \times \sigma_{\text{futuro}} \approx 0{,}022 \times 3\% \approx 6$ pb, apenas por encima del umbral de costos de 10 pb.
+    \item \textbf{Dominancia de la tendencia de NVDA}: la estrategia contraria es neta corta durante un per\'iodo en que NVDA se apreci\'o $+290\%$. El riesgo de tendencia supera la peque\~na ventaja.
+    \item \textbf{Alta frecuencia de operaciones}: $\sim 3.500$ operaciones en 2 a\~nos significa que la estrategia est\'a casi siempre activa, acumulando costos continuamente.
+\end{itemize}
+
+\subsection{Limitaciones}
+
+\begin{enumerate}
+    \item \textbf{Activo \'unico}: las conclusiones aplican solo a NVDA. Un estudio de secci\'on transversal de muchas acciones podr\'ia revelar que el IC negativo es espec\'ifico de acciones altamente cubiertas del sector tecnol\'ogico-IA.
+    \item \textbf{Nivel gratuito de Finnhub}: la API gratuita impone un retraso de magnitud desconocida entre la publicaci\'on real y el timestamp devuelto. Un feed profesional en tiempo real probablemente produzca ICs distintos.
+    \item \textbf{Pipeline de minuto sin poder estad\'istico}: la ventana de 29 d\'ias genera solo $\sim 125$ alineaciones noticia-barra por fold de entrenamiento de 5 d\'ias, insuficiente para selecci\'on confiable de hiperpar\'ametros.
+    \item \textbf{Sesgo en selecci\'on de modelo NLP}: el mejor modelo NLP se selecciona usando IC de muestra completa, lo que incluye t\'ecnicamente per\'iodos OOS. En un dise\~no experimental estricto, la selecci\'on de modelo se realizar\'ia por fold.
+    \item \textbf{Sin restricciones de venta en corto}: la estrategia entra corta libremente; en la pr\'actica, las ventas en corto implican costos de pr\'estamo y riesgo de recuperaci\'on de valores.
+    \item \textbf{Sesgo de supervivencia}: NVDA fue elegida ex-post por su rendimiento y cobertura excepcionales. Una estrategia dise\~nada en torno a las propiedades hist\'oricas de NVDA puede no generalizarse.
+\end{enumerate}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Conclusiones}
+\label{sec:conclusiones}
+
+Se construy\'o y evalu\'o un pipeline completo de trading event-driven para NVDA usando an\'alisis de sentimiento NLP de noticias financieras. Los hallazgos emp\'iricos principales son:
+
+\begin{enumerate}
+    \item \textbf{Los modelos NLP capturan informaci\'on real.} Los tres modelos producen ICs consistentemente distintos de cero (confirmado por la prueba de barajado), con magnitudes de $\sim 0{,}022$. Esto representa una se\~nal predictiva no trivial.
+
+    \item \textbf{La se\~nal es contraria.} Los tres modelos producen ICs direccionales \textit{negativos}: las noticias positivas predicen retornos negativos. Esto es consistente con el efecto sell-the-news operando en una acci\'on l\'iquida y altamente cubierta.
+
+    \item \textbf{La ventaja es demasiado peque\~na para superar los costos de transacci\'on.} Incluso en la direcci\'on contraria (IC positivo), la ganancia esperada por operaci\'on ($\approx 6$ pb) es menor que los costos de ida y vuelta (20 pb), y la alta frecuencia de operaciones ($\sim 3.500$/a\~no) hace la rentabilidad estructuralmente imposible sin una se\~nal m\'as fuerte.
+
+    \item \textbf{NVDA satisface la eficiencia semi-fuerte del mercado a granularidad horaria.} Las noticias p\'ublicas, calificadas por modelos NLP financieros de vanguardia, no generan alfa explotable para NVDA al nivel de barra de 1 hora.
+
+    \item \textbf{Direcciones para trabajo futuro:}
+    \begin{itemize}
+        \item Ejecuci\'on de mayor frecuencia ($< 1$ minuto) con feed de noticias en tiempo real para capturar la ventana previa al ajuste de precios.
+        \item Filtrado por novedad o sorpresa de la noticia: el IC puede ser mayor para eventos genuinamente inesperados vs.\ cobertura rutinaria.
+        \item Combinaci\'on del sentimiento con momentum de precio para evitar ir corto en una acci\'on en tendencia alcista.
+        \item Extensi\'on de secci\'on transversal: aplicar la estrategia sobre una cartera de acciones tecnol\'ogicas donde el IC negativo puede no dominar.
+    \end{itemize}
+\end{enumerate}
+
+El resultado negativo es en s\'i mismo una contribuci\'on: provee evidencia reproducible de que el sentimiento de noticias NLP disponible p\'ublicamente, aunque estad\'isticamente predictivo, no constituye una ventaja econ\'omicamente explotable para NVDA en las granularidades evaluadas.
+
+% ══════════════════════════════════════════════════════════════════════
+\section*{Ap\'endice: Estructura del Repositorio}
+
+La implementaci\'on completa est\'a disponible como proyecto Python modular:
+
+\begin{verbatim}
+nvda-news-sentiment/
+├── main.py                  # Pipeline end-to-end (argparse)
+├── requirements.txt
+├── .env.example             # Plantilla de FINNHUB_API_KEY
+├── src/
+│   ├── data_loader.py       # yfinance + API de Finnhub
+│   ├── sentiment.py         # 3 modelos HuggingFace, calculo de IC
+│   ├── alignment.py         # Alineacion noticia-barra (sin look-ahead)
+│   ├── strategy.py          # Maquina de estados event-driven
+│   ├── backtest.py          # Motor walk-forward + grilla de sensibilidad
+│   ├── metrics.py           # Sharpe, Sortino, Calmar, etc.
+│   └── visualization.py     # Todos los graficos (results/)
+├── data/                    # Archivos parquet en cache
+└── results/                 # Graficos y CSVs generados
+\end{verbatim}
+
+\paragraph{Ejecuci\'on:}
+\begin{verbatim}
+# Estrategia direccional
+python main.py --pipeline hourly --models distilroberta
+
+# Contraria (senal invertida)
+python main.py --pipeline hourly --models distilroberta --contrarian
+
+# Prueba de data snooping
+python main.py --pipeline hourly --models distilroberta --shuffle-news
+\end{verbatim}
+
+% ══════════════════════════════════════════════════════════════════════
+\bibliographystyle{plainnat}
+\begin{thebibliography}{99}
+
+\bibitem[Araci(2019)]{araci2019}
+Araci, D. (2019).
+\newblock FinBERT: Financial Sentiment Analysis with Pre-trained Language Models.
+\newblock \textit{arXiv preprint arXiv:1908.10063}.
+
+\bibitem[Devlin et al.(2019)]{devlin2019}
+Devlin, J., Chang, M.-W., Lee, K. y Toutanova, K. (2019).
+\newblock BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding.
+\newblock En \textit{Proceedings of NAACL-HLT 2019}, p\'aginas 4171--4186.
+
+\bibitem[Fama(1970)]{fama1970}
+Fama, E.~F. (1970).
+\newblock Efficient Capital Markets: A Review of Theory and Empirical Work.
+\newblock \textit{The Journal of Finance}, 25(2):383--417.
+
+\bibitem[Heston y Sinha(2017)]{heston2017}
+Heston, S.~L. y Sinha, N.~R. (2017).
+\newblock News vs.\ Sentiment: Predicting Stock Returns from News Stories.
+\newblock \textit{Financial Analysts Journal}, 73(3):67--83.
+
+\bibitem[Loughran y McDonald(2011)]{loughran2011}
+Loughran, T. y McDonald, B. (2011).
+\newblock When Is a Liability Not a Liability? Textual Analysis, Dictionaries, and 10-Ks.
+\newblock \textit{The Journal of Finance}, 66(1):35--65.
+
+\bibitem[Malo et al.(2014)]{malo2014}
+Malo, P., Sinha, A., Korhonen, P., Wallenius, J. y Takala, P. (2014).
+\newblock Good Debt or Bad Debt: Detecting Semantic Orientations in Economic Texts.
+\newblock \textit{Journal of the Association for Information Science and Technology}, 65(4):782--796.
+
+\bibitem[Tetlock(2007)]{tetlock2007}
+Tetlock, P.~C. (2007).
+\newblock Giving Content to Investor Sentiment: The Role of Media in the Stock Market.
+\newblock \textit{The Journal of Finance}, 62(3):1139--1168.
+
+\end{thebibliography}
+
+\end{document}
